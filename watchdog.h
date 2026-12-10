@@ -1,9 +1,12 @@
 // homelab-watchdog checker: runs in its own FreeRTOS task so slow/failed connects never block the ESPHome loop.
 // Each target is checked every ~60 s; 3 failures in a row = DOWN alert, first success after that = RECOVERED alert.
-// Alerts go straight to a Discord webhook (queued and retried if the internet is down); Kuma gets a push each cycle.
+// Alerts go straight to a Discord webhook (queued and retried if the internet is down); Kuma gets a push each cycle,
+// and (if configured) warden's heartbeat gets a status report each cycle.
+// It only checks and alerts. There is no wake (Wake-on-LAN or any other power control) in this firmware.
 #pragma once
 #include <string>
 #include <deque>
+#include <vector>
 #include <atomic>
 #include <cstring>
 #include "freertos/FreeRTOS.h"
@@ -15,6 +18,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_timer.h"
 #include "esp_log.h"
+#include "heartbeat_json.h"
 
 namespace wd {
 
@@ -45,7 +49,7 @@ static State STATE[N];
 static std::atomic<int> DOWN_COUNT{0};
 static std::atomic<int> QUEUED{0};
 static std::atomic<uint32_t> CYCLES{0};
-static std::string WEBHOOK, KUMA_PUSH, DEADMAN_URL, DEADMAN_TOKEN;
+static std::string WEBHOOK, KUMA_PUSH, DEADMAN_URL, DEADMAN_TOKEN, WARDEN_URL, WARDEN_TOKEN;
 static std::deque<std::string> QUEUE;
 static SemaphoreHandle_t QMUX = nullptr;
 static std::atomic<bool> NET_UP{false};
@@ -119,6 +123,33 @@ static void flush_queue() {
   }
 }
 
+static const char *state_word(int i) {
+  const State &s = STATE[i];
+  if (!s.checked) return "waiting";
+  if (s.down) return "down";
+  if (!s.up) return "failing";
+  return "up";
+}
+
+// Report this cycle to warden's heartbeat (one POST, bearer token, https only). warden marks the watchdog
+// itself down when these stop arriving, so a dead or unplugged board is noticed off-board too.
+static void report_to_warden() {
+  if (WARDEN_URL.empty()) return;
+  static bool warned = false;
+  if (!heartbeat_url_ok(WARDEN_URL)) {
+    if (!warned) { ESP_LOGW(TAG, "warden heartbeat URL is not https: not sending the token in clear"); warned = true; }
+    return;
+  }
+  std::vector<HbTarget> ts;
+  ts.reserve(N);
+  for (int i = 0; i < N; i++)
+    ts.push_back({TARGETS[i].name, TARGETS[i].host, TARGETS[i].port, state_word(i), STATE[i].fails.load()});
+  std::string body = heartbeat_json("homelab-watchdog", (uint64_t) (esp_timer_get_time() / 1000000LL),
+                                    CYCLES.load(), QUEUED.load(), ts);
+  int code = http_req(WARDEN_URL, body.c_str(), WARDEN_TOKEN);
+  if (code < 200 || code >= 300) ESP_LOGW(TAG, "warden heartbeat failed (%d)", code);
+}
+
 static void task(void *) {
   bool hello = false;
   while (true) {
@@ -158,6 +189,7 @@ static void task(void *) {
         int code = http_req(DEADMAN_URL, "{}", DEADMAN_TOKEN);
         if (code < 200 || code >= 300) ESP_LOGW(TAG, "dead-man ping failed (%d)", code);
       }
+      report_to_warden();
       flush_queue();
     }
     int64_t spent_ms = (esp_timer_get_time() - start) / 1000;
@@ -167,9 +199,11 @@ static void task(void *) {
 }
 
 static void start(const std::string &webhook, const std::string &kuma,
-                  const std::string &deadman_url, const std::string &deadman_token) {
+                  const std::string &deadman_url, const std::string &deadman_token,
+                  const std::string &warden_url, const std::string &warden_token) {
   if (QMUX) return;
-  WEBHOOK = webhook; KUMA_PUSH = kuma; DEADMAN_URL = deadman_url; DEADMAN_TOKEN = deadman_token; QMUX = xSemaphoreCreateMutex();
+  WEBHOOK = webhook; KUMA_PUSH = kuma; DEADMAN_URL = deadman_url; DEADMAN_TOKEN = deadman_token;
+  WARDEN_URL = warden_url; WARDEN_TOKEN = warden_token; QMUX = xSemaphoreCreateMutex();
   xTaskCreate(task, "watchdog", 8192, nullptr, 5, nullptr);
 }
 

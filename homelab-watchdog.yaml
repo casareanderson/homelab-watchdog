@@ -2,6 +2,7 @@
 # Checks 10 core targets every 60 s, alerts Discord #alerts straight from the board (3 strikes = DOWN,
 # then RECOVERED), and pushes to an Uptime Kuma push monitor so Kuma and the board watch each other.
 # Secrets live ONLY in secrets.yaml (gitignored): copy secrets.yaml.example and fill it in on your own machine.
+# It only checks and alerts. There is no wake (Wake-on-LAN or any other power control) in this firmware.
 #
 # Board pins from ESPHome's device page for this board (devices.esphome.io/devices/waveshare-esp32-p4-eth):
 # IP101 PHY, MDC GPIO31, MDIO GPIO52, PHY power GPIO51, RMII clock in on GPIO50, phy_addr 1.
@@ -11,11 +12,14 @@ substitutions:
   kuma_push_url: !secret kuma_push_url
   deadman_url: !secret deadman_url
   deadman_token: !secret deadman_token
+  warden_heartbeat_url: !secret warden_heartbeat_url
+  warden_heartbeat_token: !secret warden_heartbeat_token
 
 esphome:
   name: homelab-watchdog
   friendly_name: Homelab Watchdog
   includes:
+    - heartbeat_json.h
     - watchdog.h
 
 esp32:
@@ -40,7 +44,8 @@ ethernet:
   on_connect:
     - lambda: |-
         wd::NET_UP = true;
-        wd::start("${discord_webhook}", "${kuma_push_url}", "${deadman_url}", "${deadman_token}");
+        wd::start("${discord_webhook}", "${kuma_push_url}", "${deadman_url}", "${deadman_token}",
+                  "${warden_heartbeat_url}", "${warden_heartbeat_token}");
   on_disconnect:
     - lambda: wd::NET_UP = false;
 
@@ -50,14 +55,21 @@ http_request:
 
 logger:
 
+# Firmware updates: ESPHome's own OTA only, and only with ota_password. No web upload (see web_server.ota).
+# OTA images are not signed; the password is the only gate. Signed images need ESP-IDF secure boot (eFuses, one-way).
 ota:
   - platform: esphome
     password: !secret ota_password
 
+# No `api:` and no `captive_portal:`: nothing else on the board accepts commands.
+# Read-only status page for the LAN. Do not port-forward or reverse-proxy it: it is plain HTTP.
 web_server:
   port: 80
   version: 3
+  local: true          # serve the page's JS from flash, not from a CDN
+  ota: false           # no firmware upload through the browser
   auth:
+    type: digest       # the password never crosses the wire (basic auth sends it base64-encoded)
     username: admin
     password: !secret web_password
 
@@ -127,6 +139,9 @@ text_sensor:
     update_interval: 15s
     lambda: return wd::status(9);
 
+# Restart is kept for the firmware but hidden from the web page (internal), so the page has no admin action.
+# To restart: power-cycle the board, or re-flash with `esphome run --device <board-ip>`.
 button:
   - platform: restart
     name: "Restart"
+    internal: true
