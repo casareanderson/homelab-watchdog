@@ -1,0 +1,3 @@
+# Pinned for CI and local checks. 2026.9.1 is the version the board's firmware was built with (see README).
+esphome==2026.9.1
+PyYAML==6.0.3
